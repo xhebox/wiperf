@@ -48,7 +48,7 @@ pub const DATAGRAM_HEADER: usize = 16;
 
 /// Convert a [`completion::Error`] into [`io::Error`].
 pub fn to_io(error: completion::Error) -> io::Error {
-	io::Error::try_from(error).unwrap_or_else(io::Error::other)
+	io::Error::from(error)
 }
 
 /// Generates a random 37-byte iperf3 cookie.

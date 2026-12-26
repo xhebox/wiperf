@@ -17,10 +17,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use completion::{Buffer, Listener, StreamSocket, timeout};
+use completion::{Either, Listener, StreamSocket, TaskSet, race, sleep, timeout, timeout_at};
 use event_listener::Event;
-use futures_util::future::{Either, select};
-use futures_util::pin_mut;
 
 use crate::meter::{Meter, Window};
 use crate::protocol::{
@@ -45,38 +43,19 @@ pub trait StreamIo: 'static {
 	fn shutdown_write(&mut self) -> impl Future<Output = io::Result<()>>;
 }
 
-/// [`completion::StreamSocket`] paired with reusable I/O buffers so hot-path
-/// transfers do not allocate per call.
+/// [`completion::StreamSocket`] implementing [`StreamIo`] with borrowed-slice
+/// transfers.
 pub struct SocketStream {
 	socket: StreamSocket,
-	read_buf: Buffer,
-	write_buf: Buffer,
 }
 
 impl SocketStream {
 	pub fn new(socket: StreamSocket) -> Self {
-		Self {
-			socket,
-			read_buf: Buffer::zeroed(0),
-			write_buf: Buffer::zeroed(0),
-		}
+		Self { socket }
 	}
 
 	pub fn into_inner(self) -> StreamSocket {
 		self.socket
-	}
-
-	/// A buffer of at least `len` bytes whose bytes belong to no in-flight
-	/// operation.
-	///
-	/// A cancelled operation keeps its buffer alive until the kernel reports
-	/// the completion, so `get_mut` is `None` while that is outstanding:
-	/// replacing the buffer, never mutating it, is what keeps the next
-	/// transfer from aliasing bytes the kernel still reads or writes.
-	fn reusable(buffer: &mut Buffer, len: usize) {
-		if buffer.len() < len || buffer.get_mut().is_none() {
-			*buffer = Buffer::zeroed(len);
-		}
 	}
 }
 
@@ -85,24 +64,14 @@ impl StreamIo for SocketStream {
 		if buf.is_empty() {
 			return Ok(0);
 		}
-		Self::reusable(&mut self.read_buf, buf.len());
-		let span = self.read_buf.slice(..buf.len());
-		let n = self.socket.recv(span).await.map_err(to_io)?;
-		if n > 0 {
-			let src = self.read_buf.get_mut().expect("recv completed");
-			buf[..n].copy_from_slice(&src[..n]);
-		}
-		Ok(n)
+		self.socket.recv(buf).await.map_err(to_io)
 	}
 
 	async fn write_all_bytes(&mut self, buf: &[u8]) -> io::Result<()> {
 		if buf.is_empty() {
 			return Ok(());
 		}
-		Self::reusable(&mut self.write_buf, buf.len());
-		self.write_buf.get_mut().expect("no write in flight")[..buf.len()].copy_from_slice(buf);
-		let span = self.write_buf.slice(..buf.len());
-		self.socket.send_all(span).await.map_err(to_io)?;
+		self.socket.send_all(buf).await.map_err(to_io)?;
 		Ok(())
 	}
 
@@ -129,11 +98,8 @@ pub async fn read_exact<S: StreamIo>(stream: &mut S, buf: &mut [u8]) -> io::Resu
 
 /// A wakeable stop signal shared by the control task and the data tasks.
 ///
-/// `completion::spawn` has no abort handle: dropping the returned future only
-/// detaches the task, which would leave it holding sockets and buffers until
-/// its own deadline. Every data loop therefore races its I/O against this
-/// signal, and the coordinating task awaits each spawned future before it
-/// returns.
+/// Data loops race their I/O against this signal so the coordinating task can
+/// cancel or drain them cleanly before awaiting their [`completion::JoinHandle`]s.
 #[derive(Clone)]
 pub struct Stop {
 	flag: Arc<AtomicBool>,
@@ -166,13 +132,7 @@ impl Stop {
 			if self.is_cancelled() {
 				return;
 			}
-			let remaining = deadline.saturating_duration_since(Instant::now());
-			let sleep = timeout(remaining);
-			pin_mut!(listener, sleep);
-			if matches!(select(listener, sleep).await, Either::Left(_)) {
-				return;
-			}
-			if Instant::now() >= deadline {
+			if timeout_at(deadline, listener).await.is_ok() || Instant::now() >= deadline {
 				return;
 			}
 		}
@@ -195,11 +155,9 @@ pub(crate) async fn until_stopped<T>(
 	stop: &Stop,
 	deadline: Instant,
 ) -> Option<io::Result<T>> {
-	let stopping = stop.wait(deadline);
-	pin_mut!(op, stopping);
-	match select(op, stopping).await {
-		Either::Left((result, _)) => Some(result),
-		Either::Right(_) => None,
+	match race(op, stop.wait(deadline)).await {
+		Either::Left(result) => Some(result),
+		Either::Right(()) => None,
 	}
 }
 
@@ -315,11 +273,11 @@ pub fn build_report(
 	clippy::redundant_pub_crate,
 	reason = "keep this helper crate-internal without triggering unreachable_pub"
 )]
-pub(crate) async fn control<T>(
+pub(crate) fn control<T>(
 	what: &str,
 	op: impl Future<Output = io::Result<T>>,
-) -> io::Result<T> {
-	control_for(what, CONTROL_TIMEOUT, op).await
+) -> impl Future<Output = io::Result<T>> {
+	control_for(what, CONTROL_TIMEOUT, op)
 }
 
 /// Runs a control-channel operation under an explicit limit.
@@ -327,19 +285,19 @@ pub(crate) async fn control<T>(
 	clippy::redundant_pub_crate,
 	reason = "keep this helper crate-internal without triggering unreachable_pub"
 )]
-pub(crate) async fn control_for<T>(
+pub(crate) fn control_for<T>(
 	what: &str,
 	limit: Duration,
 	op: impl Future<Output = io::Result<T>>,
-) -> io::Result<T> {
-	let timer = timeout(limit);
-	pin_mut!(op, timer);
-	match select(op, timer).await {
-		Either::Left((result, _)) => result,
-		Either::Right(_) => Err(io::Error::new(
-			io::ErrorKind::TimedOut,
-			format!("{what} timed out after {limit:?}"),
-		)),
+) -> impl Future<Output = io::Result<T>> {
+	let fut = timeout(limit, op);
+	async move {
+		fut.await.map_err(|_| {
+			io::Error::new(
+				io::ErrorKind::TimedOut,
+				format!("{what} timed out after {limit:?}"),
+			)
+		})?
 	}
 }
 
@@ -516,7 +474,7 @@ where
 		let socket = listener.accept().await.map_err(to_io)?;
 		let routes = Rc::clone(&routes);
 		let on_session = Rc::clone(&on_session);
-		drop(completion::spawn(async move {
+		completion::spawn(async move {
 			let mut ctrl = SocketStream::new(socket);
 			let mut cookie = [0u8; COOKIE_SIZE];
 			if let Err(error) = control(
@@ -547,8 +505,36 @@ where
 				Err(error) => log::debug!("wiperf: session ended: {error}"),
 			}
 			routes.borrow_mut().remove(&cookie);
-		}));
+		})
+		.detach();
 	}
+}
+
+/// Awaits every spawned stream task, collecting wire results and keeping the
+/// first failure.
+#[expect(
+	clippy::redundant_pub_crate,
+	reason = "keep this helper crate-internal without triggering unreachable_pub"
+)]
+pub(crate) async fn join_stream_tasks(
+	mut tasks: TaskSet<io::Result<(u16, Counters)>>,
+) -> (Vec<crate::protocol::StreamResultJson>, Option<io::Error>) {
+	let mut local_streams = Vec::with_capacity(tasks.len());
+	let mut first_error = None;
+	while let Some(res) = tasks.join_next().await {
+		match res {
+			Ok(Ok((index, counters))) => {
+				local_streams.push(counters.to_wire(next_stream_id(index)));
+			}
+			Ok(Err(error)) => {
+				first_error.get_or_insert(error);
+			}
+			Err(error) => {
+				first_error.get_or_insert_with(|| io::Error::other(error));
+			}
+		}
+	}
+	(local_streams, first_error)
 }
 
 /// Serves one stream test after its parameters were read.
@@ -610,21 +596,18 @@ where
 	let reverse = params.is_reverse();
 	let stop = Stop::new();
 
-	let tasks: Vec<_> = data_streams
-		.into_iter()
-		.enumerate()
-		.map(|(index, mut stream)| {
-			let stop = stop.clone();
-			completion::spawn(async move {
-				let counters = if reverse {
-					blast_stream(&mut stream, blksize, window, &stop).await?
-				} else {
-					absorb_stream(&mut stream, RECEIVE_BLOCK, window, &stop).await?
-				};
-				Ok::<(u16, Counters), io::Error>((index as u16, counters))
-			})
-		})
-		.collect();
+	let mut tasks = TaskSet::new();
+	for (index, mut stream) in data_streams.into_iter().enumerate() {
+		let stop = stop.clone();
+		tasks.spawn(async move {
+			let counters = if reverse {
+				blast_stream(&mut stream, blksize, window, &stop).await?
+			} else {
+				absorb_stream(&mut stream, RECEIVE_BLOCK, window, &stop).await?
+			};
+			Ok::<(u16, Counters), io::Error>((index as u16, counters))
+		});
+	}
 
 	// The client sends TEST_END when its own window closes. A client that
 	// vanishes instead fails this read, which then cancels and joins the data
@@ -644,15 +627,7 @@ where
 	if end.is_err() || reverse {
 		stop.cancel();
 	}
-	let mut local_streams = Vec::with_capacity(tasks.len());
-	let mut first_error = None;
-	for task in tasks {
-		match task.await {
-			Ok((index, counters)) => local_streams.push(counters.to_wire(next_stream_id(index))),
-			Err(error) if first_error.is_none() => first_error = Some(error),
-			Err(_) => {}
-		}
-	}
+	let (local_streams, first_error) = join_stream_tasks(tasks).await;
 	control(
 		"sending EXCHANGE_RESULTS",
 		write_state(ctrl, TestState::ExchangeResults),
@@ -718,9 +693,9 @@ where
 	}
 	let mut wire_params = params.clone();
 	wire_params.tcp = Some(true);
-	if wire_params.client_version.is_none() {
-		wire_params.client_version = Some(format!("wiperf-{}", env!("CARGO_PKG_VERSION")));
-	}
+	wire_params
+		.client_version
+		.get_or_insert_with(|| format!("wiperf-{}", env!("CARGO_PKG_VERSION")));
 	control(
 		"sending the test parameters",
 		write_json(&mut ctrl, &wire_params),
@@ -768,21 +743,18 @@ where
 	let reverse = wire_params.is_reverse();
 	let stop = Stop::new();
 
-	let tasks: Vec<_> = data_streams
-		.into_iter()
-		.enumerate()
-		.map(|(index, mut stream)| {
-			let stop = stop.clone();
-			completion::spawn(async move {
-				let counters = if reverse {
-					absorb_stream(&mut stream, RECEIVE_BLOCK, window, &stop).await?
-				} else {
-					blast_stream(&mut stream, blksize, window, &stop).await?
-				};
-				Ok::<(u16, Counters), io::Error>((index as u16, counters))
-			})
-		})
-		.collect();
+	let mut tasks = TaskSet::new();
+	for (index, mut stream) in data_streams.into_iter().enumerate() {
+		let stop = stop.clone();
+		tasks.spawn(async move {
+			let counters = if reverse {
+				absorb_stream(&mut stream, RECEIVE_BLOCK, window, &stop).await?
+			} else {
+				blast_stream(&mut stream, blksize, window, &stop).await?
+			};
+			Ok::<(u16, Counters), io::Error>((index as u16, counters))
+		});
+	}
 
 	// Both directions run for the full `time`; the data loops stop themselves
 	// at the window's deadline.
@@ -790,9 +762,8 @@ where
 		"running the test window",
 		Duration::from_secs(u64::from(wire_params.seconds())) + CONTROL_TIMEOUT,
 		async {
-			timeout(Duration::from_secs(u64::from(wire_params.seconds())))
-				.await
-				.map_err(to_io)
+			sleep(Duration::from_secs(u64::from(wire_params.seconds()))).await;
+			Ok(())
 		},
 	)
 	.await;
@@ -803,15 +774,7 @@ where
 		stop.cancel();
 	}
 
-	let mut local_streams = Vec::with_capacity(tasks.len());
-	let mut first_error = None;
-	for task in tasks {
-		match task.await {
-			Ok((index, counters)) => local_streams.push(counters.to_wire(next_stream_id(index))),
-			Err(error) if first_error.is_none() => first_error = Some(error),
-			Err(_) => {}
-		}
-	}
+	let (local_streams, first_error) = join_stream_tasks(tasks).await;
 	window_result?;
 
 	control(

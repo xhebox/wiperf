@@ -22,6 +22,9 @@
 //! for 10 s and reports the last 8 s. [`Window`] carries both instants, and
 //! [`Meter`] counts only bytes that arrive between them.
 
+#![feature(async_drop)]
+#![allow(incomplete_features)]
+
 mod meter;
 mod protocol;
 mod stream;
@@ -54,7 +57,7 @@ pub use udp::run_udp_client;
 /// The control connection decides the transport: a TCP test accepts its data
 /// connections on the same listener, while a UDP test binds `bind_addr` for
 /// the datagram flows. The state machine itself is the generic one in
-/// [`stream`], so there is no second copy for the IP case.
+/// [`serve_stream_control`], so there is no second copy for the IP case.
 pub async fn serve_ip_once(
 	listener: &Listener,
 	bind_addr: SocketAddr,
@@ -79,10 +82,12 @@ mod tests {
 	use std::io::{Read, Write};
 	use std::time::{Duration, Instant};
 
+	#[cfg(unix)]
+	use super::serve_stream_listener;
 	use super::{
 		SocketStream, TestParams, TestState, bind_tcp, bind_unix, connect_tcp, connect_unix,
 		make_cookie, next_stream_id, run_stream_client, run_udp_client, serve_ip_once,
-		serve_stream_listener, serve_stream_once, to_io,
+		serve_stream_once, to_io,
 	};
 
 	fn tempdir() -> tempfile::TempDir {
@@ -184,7 +189,7 @@ mod tests {
 				let client_report = run_stream_client(&params, || connect_tcp(addr))
 					.await
 					.unwrap();
-				let (_srv_params, server_report) = server.await.unwrap();
+				let (_srv_params, server_report) = server.await.unwrap().unwrap();
 				assert_eq!(client_report.streams.len(), 2);
 				assert_eq!(server_report.streams.len(), 2);
 				for stream in &client_report.streams {
@@ -217,7 +222,7 @@ mod tests {
 			let client_report = run_stream_client(&params, || async { connect_unix(&path) })
 				.await
 				.unwrap();
-			server.await.unwrap();
+			server.await.unwrap().unwrap();
 			assert_eq!(client_report.streams.len(), 2);
 			for stream in &client_report.streams {
 				assert!(stream.sender.unwrap().bytes >= 1024);
@@ -246,7 +251,7 @@ mod tests {
 					..Default::default()
 				};
 				let client_report = run_udp_client(&params, addr).await.unwrap();
-				let _server_report = server.await.unwrap();
+				let _server_report = server.await.unwrap().unwrap();
 				assert_eq!(client_report.streams.len(), 1);
 				assert!(client_report.streams[0].sender.unwrap().packets > 0);
 			}
@@ -293,11 +298,9 @@ mod tests {
 				let sock = listener.accept().await.map_err(to_io)?;
 				Ok(SocketStream::new(sock))
 			});
-			let timer = completion::timeout(Duration::from_secs(2));
-			futures_util::pin_mut!(server, timer);
-			match futures_util::future::select(server, timer).await {
-				futures_util::future::Either::Left((result, _)) => result,
-				futures_util::future::Either::Right(_) => {
+			match completion::timeout(Duration::from_secs(2), server).await {
+				Ok(result) => result,
+				Err(_) => {
 					panic!("the server kept its data tasks after the client vanished")
 				}
 			}
@@ -324,6 +327,7 @@ mod tests {
 		assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
 	}
 
+	#[cfg(unix)]
 	#[test]
 	fn concurrent_stream_sessions_do_not_block_each_other() {
 		let dir = tempdir();
@@ -358,7 +362,7 @@ mod tests {
 			.unwrap();
 			assert_eq!(report.streams.len(), 1);
 			assert!(report.streams[0].sender.unwrap().bytes > 0);
-			drop(server);
+			server.cancel().await;
 		})
 		.unwrap();
 		stalled.join().unwrap();

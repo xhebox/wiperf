@@ -1,5 +1,5 @@
 [toolchain]
-channel = "nightly-2026-10-09"
+channel = "nightly-2026-12-18"
 components = ["rustfmt", "clippy"]
 targets = [
 	"x86_64-unknown-linux-musl",

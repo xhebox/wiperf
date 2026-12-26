@@ -1,6 +1,8 @@
 //! `wiperf` CLI: lightweight iperf3-compatible benchmark client and server
 //! built on `completion` and `argh`.
 
+#![feature(async_drop)]
+#![allow(incomplete_features)]
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use std::io;
