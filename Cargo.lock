@@ -102,7 +102,7 @@ dependencies = [
 [[package]]
 name = "completion-async"
 version = "0.2.5"
-source = "git+https://forgejo.xhebox.fyi/xhe/completion-rt.git?rev=f997c5f#f997c5feb35879d53ae5f37d68a1a8903bca6918"
+source = "git+https://forgejo.xhebox.fyi/xhe/completion-rt.git?rev=fa953af#fa953af7bd33762859568c0d5a22bcec8ae3b28b"
 dependencies = [
  "blocking",
  "crossbeam-queue",
