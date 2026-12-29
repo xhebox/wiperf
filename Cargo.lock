@@ -102,7 +102,7 @@ dependencies = [
 [[package]]
 name = "completion-async"
 version = "0.2.5"
-source = "git+https://forgejo.xhebox.fyi/xhe/completion-rt.git?rev=fa953af#fa953af7bd33762859568c0d5a22bcec8ae3b28b"
+source = "git+https://forgejo.xhebox.fyi/xhe/completion-rt.git?rev=8ff9f44#8ff9f44faec5a08d3497d86aeaa65cf4adb03e85"
 dependencies = [
  "blocking",
  "crossbeam-queue",
@@ -511,7 +511,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -626,7 +626,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
