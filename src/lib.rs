@@ -22,9 +22,6 @@
 //! for 10 s and reports the last 8 s. [`Window`] carries both instants, and
 //! [`Meter`] counts only bytes that arrive between them.
 
-#![feature(async_drop)]
-#![allow(incomplete_features)]
-
 mod meter;
 mod protocol;
 mod stream;

@@ -21,7 +21,7 @@ path = "src/main.rs"
 
 [dependencies]
 argh = "0.1"
-completion = { package = "completion-async", git = "https://forgejo.xhebox.fyi/xhe/completion-rt.git", rev = "8ff9f44" }
+completion = { package = "completion-async", git = "https://forgejo.xhebox.fyi/xhe/completion-rt.git", rev = "75cd03c" }
 event-listener = "5"
 getrandom = "0.3"
 log = { version = "0.4.34", features = ["std", "kv"] }

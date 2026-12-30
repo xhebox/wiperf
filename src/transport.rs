@@ -8,7 +8,7 @@ use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
 
-use completion::{Listener, OwnedSocket, StreamSocket, SyncDrop};
+use completion::{Listener, OwnedSocket, StreamSocket};
 use socket2::{Domain, SockAddr, Socket, Type};
 
 use crate::protocol::to_io;
@@ -31,17 +31,15 @@ pub fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
 
 /// Connects a TCP [`SocketStream`], trying every address `host` resolves to.
 pub async fn connect_tcp_any(host: &str, port: u16) -> io::Result<SocketStream> {
-	let addrs = SyncDrop::new(resolve(host, port)?);
-	let mut last = SyncDrop::new(None);
-	for &addr in addrs.iter() {
+	let addrs = resolve(host, port)?;
+	let mut last = None;
+	for &addr in &addrs {
 		match connect_tcp(addr).await {
 			Ok(stream) => return Ok(stream),
-			Err(error) => *last = Some(error),
+			Err(error) => last = Some(error),
 		}
 	}
-	Err(last
-		.into_inner()
-		.unwrap_or_else(|| io::Error::other("no address to connect to")))
+	Err(last.unwrap_or_else(|| io::Error::other("no address to connect to")))
 }
 
 /// Connects a TCP [`SocketStream`].
