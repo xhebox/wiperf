@@ -291,11 +291,13 @@ mod tests {
 
 		let started = Instant::now();
 		let result = completion::block_on(async {
+			use completion::FutureExt;
+
 			let server = serve_stream_once(|| async {
 				let sock = listener.accept().await.map_err(to_io)?;
 				Ok(SocketStream::new(sock))
 			});
-			match completion::timeout(Duration::from_secs(2), server).await {
+			match server.timeout(Duration::from_secs(2)).await {
 				Ok(result) => result,
 				Err(_) => {
 					panic!("the server kept its data tasks after the client vanished")

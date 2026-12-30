@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use completion::{Either, Listener, StreamSocket, TaskSet, race, sleep, timeout, timeout_at};
+use completion::{FutureExt, Listener, StreamSocket, TaskSet, select, sleep};
 use event_listener::Event;
 
 use crate::meter::{Meter, Window};
@@ -132,7 +132,7 @@ impl Stop {
 			if self.is_cancelled() {
 				return;
 			}
-			if timeout_at(deadline, listener).await.is_ok() || Instant::now() >= deadline {
+			if listener.timeout_at(deadline).await.is_ok() || Instant::now() >= deadline {
 				return;
 			}
 		}
@@ -155,9 +155,9 @@ pub(crate) async fn until_stopped<T>(
 	stop: &Stop,
 	deadline: Instant,
 ) -> Option<io::Result<T>> {
-	match race(op, stop.wait(deadline)).await {
-		Either::Left(result) => Some(result),
-		Either::Right(()) => None,
+	select! {
+		result = op => Some(result),
+		() = stop.wait(deadline) => None,
 	}
 }
 
@@ -290,7 +290,7 @@ pub(crate) fn control_for<T>(
 	limit: Duration,
 	op: impl Future<Output = io::Result<T>>,
 ) -> impl Future<Output = io::Result<T>> {
-	let fut = timeout(limit, op);
+	let fut = op.timeout(limit);
 	async move {
 		fut.await.map_err(|_| {
 			io::Error::new(

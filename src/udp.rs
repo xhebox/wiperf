@@ -13,7 +13,7 @@ use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use completion::{DatagramSocket, OwnedSocket, StreamSocket, TaskSet, sleep, timeout};
+use completion::{DatagramSocket, FutureExt, OwnedSocket, StreamSocket, TaskSet, sleep};
 use socket2::{Domain, SockAddr, Socket, Type};
 
 use crate::meter::{Meter, Window};
@@ -74,7 +74,10 @@ async fn udp_handshake_client(socket: &DatagramSocket) -> io::Result<()> {
 	while Instant::now() < deadline {
 		socket.send(&send_buf).await.map_err(to_io)?;
 		let mut recv_buf = [0u8; 64];
-		if let Ok(Ok(n)) = timeout(Duration::from_millis(250), socket.recv(&mut recv_buf)).await
+		if let Ok(Ok(n)) = socket
+			.recv(&mut recv_buf)
+			.timeout(Duration::from_millis(250))
+			.await
 			&& n >= 4
 		{
 			let reply = u32::from_ne_bytes(recv_buf[..4].try_into().unwrap());
@@ -441,7 +444,7 @@ async fn accept_udp_peers(bound: &BoundUdp, stream_count: usize) -> io::Result<A
 				}
 			}
 			Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-				drop(timeout(RECV_POLL, wait_udp.readable()).await);
+				drop(wait_udp.readable().timeout(RECV_POLL).await);
 			}
 			Err(e) => return Err(e),
 		}
